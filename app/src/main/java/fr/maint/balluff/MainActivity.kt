@@ -13,6 +13,7 @@ import android.text.InputFilter
 import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.View
 import android.widget.*
 import java.io.IOException
 
@@ -27,6 +28,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
     private var uid: ByteArray? = null
     private var blockSize = 8
     private var page = 0
+    private var utf8 = false
     private var syncing = false
     @Volatile private var armed: ByteArray? = null
     private val hexCells = arrayOfNulls<EditText>(PAGE)
@@ -41,6 +43,28 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         val prev = Button(this).apply { text = "◀"; setOnClickListener { if (page > 0) { page--; buildPage() } } }
         val next = Button(this).apply { text = "▶"; setOnClickListener { if ((page + 1) * PAGE < edited.size) { page++; buildPage() } } }
         val nav = LinearLayout(this).apply { addView(prev); addView(pageLabel); addView(next) }
+        val enc = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("ISO-8859-1", "UTF-8"))
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { utf8 = pos == 1; refreshPage() }
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        }
+        val encRow = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(TextView(this@MainActivity).apply { text = "Codage des lettres : " })
+            addView(enc)
+        }
+        val addr = EditText(this).apply {
+            hint = "Adresse (octet)"; setText("0"); inputType = InputType.TYPE_CLASS_NUMBER
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        val txt = EditText(this).apply {
+            hint = "Texte à écrire"; isSingleLine = true
+            layoutParams = LinearLayout.LayoutParams(0, -2, 2f)
+        }
+        val put = Button(this).apply { text = "Placer"; setOnClickListener { insertText(addr.text.toString(), txt.text.toString()) } }
+        val textRow = LinearLayout(this).apply { addView(addr); addView(txt); addView(put) }
         val write = Button(this).apply { text = "Écrire les modifications"; setOnClickListener { arm() } }
         val cancel = Button(this).apply {
             text = "Annuler les modifications"
@@ -49,13 +73,38 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(12, 12, 12, 12)
-            listOf(status, write, cancel, nav, grid).forEach { addView(it) }
+            listOf(status, encRow, textRow, write, cancel, nav, grid).forEach { addView(it) }
         }
         setContentView(ScrollView(this).apply { fitsSystemWindows = true; addView(box) })
         status.text = if (nfc == null) "Pas de NFC sur ce téléphone." else "Approchez le tag pour le lire."
     }
 
-    private fun disp(v: Int) = if (v in 32..126) v.toChar().toString() else "."
+    // Texte affiché pour chaque octet, selon le codage choisi
+    private fun letters(): Array<String> {
+        val n = edited.size
+        val out = Array(n) { "." }
+        var i = 0
+        while (i < n) {
+            val b = edited[i].toInt() and 0xFF
+            if (!utf8) { out[i] = if (b in 32..126 || b >= 160) b.toChar().toString() else "."; i++; continue }
+            if (b in 32..126) { out[i] = b.toChar().toString(); i++; continue }
+            val len = when (b) { in 0xC2..0xDF -> 2; in 0xE0..0xEF -> 3; in 0xF0..0xF4 -> 4; else -> 1 }
+            if (len > 1 && i + len <= n && (1 until len).all { (edited[i + it].toInt() and 0xC0) == 0x80 }) {
+                val s = String(edited, i, len, Charsets.UTF_8)
+                if (!s.contains('\uFFFD')) {
+                    out[i] = s
+                    for (k in 1 until len) out[i + k] = "·"
+                    i += len; continue
+                }
+            }
+            i++
+        }
+        return out
+    }
+
+    private fun encode(cp: Int): ByteArray =
+        if (utf8) String(Character.toChars(cp)).toByteArray(Charsets.UTF_8)
+        else byteArrayOf(if (cp < 256) cp.toByte() else 63)
 
     private fun frame(changed: Boolean) = GradientDrawable().apply {
         setColor(if (changed) 0xFFFFF59D.toInt() else Color.WHITE)
@@ -72,6 +121,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         typeface = Typeface.MONOSPACE; textSize = 13f; gravity = Gravity.CENTER
         minWidth = 0; minimumWidth = 0; setPadding(0, 10, 0, 10)
         isSingleLine = true
+        setSelectAllOnFocus(true)
         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
     }
 
@@ -81,72 +131,93 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         override fun afterTextChanged(s: Editable?) { f() }
     })
 
-    private fun paint(idx: Int) {
-        val rel = idx - page * PAGE
-        val changed = edited[idx] != original[idx]
-        hexCells[rel]?.background = frame(changed)
-        letterCells[rel]?.background = frame(changed)
+    // Met à jour les cases affichées sans les recréer (pour garder le focus)
+    private fun refreshPage(skipHex: Int = -1) {
+        if (edited.isEmpty()) return
+        val start = page * PAGE
+        val end = minOf(start + PAGE, edited.size)
+        val lt = letters()
+        syncing = true
+        for (idx in start until end) {
+            val h = hexCells[idx - start] ?: continue
+            val l = letterCells[idx - start] ?: continue
+            if (idx != skipHex) {
+                val s = "%02X".format(edited[idx].toInt() and 0xFF)
+                if (h.text.toString() != s) h.setText(s)
+            }
+            if (l.text.toString() != lt[idx]) l.setText(lt[idx])
+            l.tag = lt[idx]
+            val ch = edited[idx] != original[idx]
+            h.background = frame(ch); l.background = frame(ch)
+        }
+        syncing = false
     }
 
     private fun buildPage() {
         grid.removeAllViews()
         hexCells.fill(null); letterCells.fill(null)
         if (edited.isEmpty()) { pageLabel.text = "—"; return }
+        val cols = minOf(8, blockSize)
         val start = page * PAGE
         val end = minOf(start + PAGE, edited.size)
         pageLabel.text = "Octets $start–${end - 1} / ${edited.size}"
-        val head = LinearLayout(this).apply {
-            addView(label("Adr", 1.6f))
-            for (i in 0..7) addView(label(i.toString(), 1f))
-        }
-        grid.addView(head)
+        grid.addView(LinearLayout(this).apply {
+            addView(label("Bank", 1.8f))
+            for (i in 0 until cols) addView(label(i.toString(), 1f))
+        })
         var a = start
         while (a < end) {
             val hexLine = LinearLayout(this)
             val letterLine = LinearLayout(this)
-            hexLine.addView(label("%04d".format(a), 1.6f))
-            letterLine.addView(label(if (a % blockSize == 0) "Bloc ${a / blockSize}" else "", 1.6f))
-            for (i in 0..7) {
+            hexLine.addView(label(if (a % blockSize == 0) "Bank ${a / blockSize + 1}" else "", 1.8f))
+            letterLine.addView(label("%04d".format(a), 1.8f))
+            for (i in 0 until cols) {
                 val idx = a + i
-                if (idx >= end) {
-                    hexLine.addView(label("", 1f)); letterLine.addView(label("", 1f)); continue
-                }
+                if (idx >= end) { hexLine.addView(label("", 1f)); letterLine.addView(label("", 1f)); continue }
                 val hex = cell().apply {
                     filters = arrayOf(InputFilter.AllCaps(), InputFilter.LengthFilter(2),
                         InputFilter { src, s, e, _, _, _ -> if (src.subSequence(s, e).all { it in "0123456789ABCDEFabcdef" }) null else "" })
                 }
-                val let = cell().apply { filters = arrayOf(InputFilter.LengthFilter(1)) }
-                val v = edited[idx].toInt() and 0xFF
-                hex.setText("%02X".format(v))
-                let.setText(disp(v))
+                val let = cell().apply { filters = arrayOf(InputFilter.LengthFilter(2)) }
                 hexCells[idx - start] = hex; letterCells[idx - start] = let
-                paint(idx)
                 hex.onChange {
                     if (!syncing) {
                         val n = hex.text.toString().toIntOrNull(16)
-                        if (n != null) {
-                            edited[idx] = n.toByte()
-                            syncing = true; let.setText(disp(n)); syncing = false
-                        }
-                        paint(idx)
+                        if (n != null) { edited[idx] = n.toByte(); refreshPage(skipHex = idx) }
                     }
                 }
                 let.onChange {
                     if (!syncing) {
-                        val t = let.text.toString()
-                        if (t.isNotEmpty()) {
-                            val n = if (t[0].code < 256) t[0].code else 63
-                            edited[idx] = n.toByte()
-                            syncing = true; hex.setText("%02X".format(n)); syncing = false
+                        val prev = (let.tag as? String) ?: ""
+                        var t = let.text.toString()
+                        if (t != prev && t.isNotEmpty()) {
+                            if (prev.isNotEmpty() && t.length > prev.length)
+                                t = if (t.startsWith(prev)) t.substring(prev.length) else if (t.endsWith(prev)) t.substring(0, t.length - prev.length) else t
+                            val bytes = encode(t.codePointAt(0))
+                            if (idx + bytes.size > edited.size) status.text = "Pas assez de place pour ce caractère."
+                            else { bytes.copyInto(edited, idx); refreshPage() }
                         }
-                        paint(idx)
                     }
                 }
                 hexLine.addView(hex); letterLine.addView(let)
             }
             grid.addView(hexLine); grid.addView(letterLine)
-            a += 8
+            a += cols
         }
+        refreshPage()
+    }
+
+    // Place un texte dans le tableau à l'adresse donnée (avec le codage choisi)
+    private fun insertText(addrText: String, text: String) {
+        if (edited.isEmpty()) { status.text = "Lisez d'abord un tag."; return }
+        val a = addrText.toIntOrNull()
+        val bytes = text.toByteArray(if (utf8) Charsets.UTF_8 else Charsets.ISO_8859_1)
+        if (a == null || a < 0 || bytes.isEmpty()) { status.text = "Adresse ou texte invalide."; return }
+        if (a + bytes.size > edited.size) { status.text = "Dépassement : ${a + bytes.size} octets demandés, ${edited.size} disponibles."; return }
+        bytes.copyInto(edited, a)
+        page = a / PAGE
+        buildPage()
+        status.text = "${bytes.size} octet(s) placés à l'adresse $a (jaune). Touchez « Écrire les modifications »."
     }
 
     private fun arm() {
@@ -158,7 +229,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
 
     private fun load(id: ByteArray, data: ByteArray, size: Int) {
         uid = id; blockSize = size; original = data; edited = data.copyOf(); page = 0
-        status.text = "UID : ${id.reversedArray().joinToString(" ") { "%02X".format(it) }}\n${data.size} octets, blocs de $size octets.\nTouchez une case pour modifier (jaune = modifié)."
+        status.text = "UID : ${id.reversedArray().joinToString(" ") { "%02X".format(it) }}\n${data.size} octets, ${data.size / size} banks de $size octets.\nTouchez une case pour modifier (jaune = modifié)."
         buildPage()
     }
 
@@ -204,7 +275,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                 val check = readRange(v, id, 0, total, size)
                 if (!check.contentEquals(job)) throw IOException("La relecture ne correspond pas.")
                 armed = null
-                runOnUiThread { load(id, check, size); status.text = "ÉCRITURE OK : $n bloc(s) écrit(s) et vérifié(s)." }
+                runOnUiThread { load(id, check, size); status.text = "ÉCRITURE OK : $n bank(s) écrit(s) et vérifié(s)." }
             }
         } catch (e: Exception) {
             show("Erreur : ${e.message}\nReposez le tag." + if (job != null) "\nL'écriture a pu être partielle : elle reste armée." else "")
