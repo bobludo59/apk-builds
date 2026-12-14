@@ -141,14 +141,26 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         return sb.toString()
     }
 
+    // Découpe l'affichage en lignes fixes (purement visuel, les retours à la ligne sont ignorés à l'écriture)
+    private fun wrap(s: String, n: Int): String {
+        val sb = StringBuilder(); var c = 0; var i = 0
+        while (i < s.length) {
+            val cp = s.codePointAt(i); val k = Character.charCount(cp)
+            if (c == n) { sb.append('\n'); c = 0 }
+            sb.append(s, i, i + k); c++; i += k
+        }
+        return sb.toString()
+    }
+
     private fun decode(b: ByteArray): String = when (mode) {
-        3 -> b.joinToString(" ") { "%02X".format(it) }
-        2 -> utf8Text(b)
-        else -> b.map { val v = it.toInt() and 0xFF; if (shown(v)) v.toChar() else EMPTY }.joinToString("")
+        3 -> b.toList().chunked(8).joinToString("\n") { row -> row.joinToString(" ") { "%02X".format(it) } }
+        2 -> wrap(utf8Text(b), 16)
+        else -> wrap(b.map { val v = it.toInt() and 0xFF; if (shown(v)) v.toChar() else EMPTY }.joinToString(""), 16)
     }
 
     // Texte -> octets (même longueur que le segment d'origine) ; null si hexadécimal invalide
-    private fun encode(text: String, base: ByteArray): ByteArray? {
+    private fun encode(raw: String, base: ByteArray): ByteArray? {
+        val text = raw.replace("\n", "").replace("\r", "")
         val n = base.size
         if (mode == 3) {
             val out = base.copyOf()
