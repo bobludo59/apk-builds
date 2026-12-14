@@ -23,6 +23,8 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
     private lateinit var status: TextView
     private lateinit var grid: LinearLayout
     private lateinit var pageLabel: TextView
+    private lateinit var readView: TextView
+    private lateinit var bankSpinner: Spinner
     private var original = ByteArray(0)
     private var edited = ByteArray(0)
     private var uid: ByteArray? = null
@@ -46,7 +48,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         val enc = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("ISO-8859-1", "UTF-8"))
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { utf8 = pos == 1; refreshPage() }
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { utf8 = pos == 1; refreshPage(); updateRead() }
                 override fun onNothingSelected(p: AdapterView<*>?) {}
             }
         }
@@ -55,16 +57,23 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
             addView(TextView(this@MainActivity).apply { text = "Codage des lettres : " })
             addView(enc)
         }
-        val addr = EditText(this).apply {
-            hint = "Adresse (octet)"; setText("0"); inputType = InputType.TYPE_CLASS_NUMBER
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        readView = TextView(this).apply {
+            textSize = 12f; typeface = Typeface.MONOSPACE; setTextIsSelectable(true)
+            maxLines = 10; movementMethod = android.text.method.ScrollingMovementMethod()
+            setPadding(12, 8, 12, 8); background = frame(false)
+            setOnTouchListener { v, _ -> v.parent.requestDisallowInterceptTouchEvent(true); false }
+            text = "(aucun tag lu)"
         }
-        val txt = EditText(this).apply {
-            hint = "Texte à écrire"; isSingleLine = true
-            layoutParams = LinearLayout.LayoutParams(0, -2, 2f)
+        bankSpinner = Spinner(this).apply { layoutParams = LinearLayout.LayoutParams(0, -2, 1f) }
+        val txt = EditText(this).apply { hint = "Texte à écrire"; isSingleLine = true; layoutParams = LinearLayout.LayoutParams(0, -2, 2f) }
+        val textRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; addView(bankSpinner); addView(txt) }
+        val put = Button(this).apply { text = "Placer dans le tableau"; setOnClickListener { insertText(bankSpinner.selectedItemPosition, txt.text.toString()) } }
+        val putWrite = Button(this).apply {
+            text = "Placer et écrire le tag"
+            setOnClickListener { if (insertText(bankSpinner.selectedItemPosition, txt.text.toString())) arm() }
         }
-        val put = Button(this).apply { text = "Placer"; setOnClickListener { insertText(addr.text.toString(), txt.text.toString()) } }
-        val textRow = LinearLayout(this).apply { addView(addr); addView(txt); addView(put) }
+        val readTitle = TextView(this).apply { text = "Contenu du tag (texte) :" }
+        val writeTitle = TextView(this).apply { text = "Écrire à partir de la bank :" }
         val write = Button(this).apply { text = "Écrire les modifications"; setOnClickListener { arm() } }
         val cancel = Button(this).apply {
             text = "Annuler les modifications"
@@ -73,27 +82,27 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(12, 12, 12, 12)
-            listOf(status, encRow, textRow, write, cancel, nav, grid).forEach { addView(it) }
+            listOf(status, readTitle, readView, encRow, writeTitle, textRow, put, putWrite, write, cancel, nav, grid).forEach { addView(it) }
         }
         setContentView(ScrollView(this).apply { fitsSystemWindows = true; addView(box) })
         status.text = if (nfc == null) "Pas de NFC sur ce téléphone." else "Approchez le tag pour le lire."
     }
 
     // Texte affiché pour chaque octet, selon le codage choisi
-    private fun letters(): Array<String> {
-        val n = edited.size
+    private fun letters(src: ByteArray = edited, cont: String = "·"): Array<String> {
+        val n = src.size
         val out = Array(n) { "." }
         var i = 0
         while (i < n) {
-            val b = edited[i].toInt() and 0xFF
+            val b = src[i].toInt() and 0xFF
             if (!utf8) { out[i] = if (b in 32..126 || b >= 160) b.toChar().toString() else "."; i++; continue }
             if (b in 32..126) { out[i] = b.toChar().toString(); i++; continue }
             val len = when (b) { in 0xC2..0xDF -> 2; in 0xE0..0xEF -> 3; in 0xF0..0xF4 -> 4; else -> 1 }
-            if (len > 1 && i + len <= n && (1 until len).all { (edited[i + it].toInt() and 0xC0) == 0x80 }) {
-                val s = String(edited, i, len, Charsets.UTF_8)
+            if (len > 1 && i + len <= n && (1 until len).all { (src[i + it].toInt() and 0xC0) == 0x80 }) {
+                val s = String(src, i, len, Charsets.UTF_8)
                 if (!s.contains('\uFFFD')) {
                     out[i] = s
-                    for (k in 1 until len) out[i + k] = "·"
+                    for (k in 1 until len) out[i + k] = cont
                     i += len; continue
                 }
             }
@@ -207,17 +216,27 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         refreshPage()
     }
 
-    // Place un texte dans le tableau à l'adresse donnée (avec le codage choisi)
-    private fun insertText(addrText: String, text: String) {
-        if (edited.isEmpty()) { status.text = "Lisez d'abord un tag."; return }
-        val a = addrText.toIntOrNull()
+    // Place un texte dans le tableau à partir de la bank choisie (avec le codage choisi)
+    private fun insertText(bank: Int, text: String): Boolean {
+        if (edited.isEmpty()) { status.text = "Lisez d'abord un tag."; return false }
+        val a = bank * blockSize
         val bytes = text.toByteArray(if (utf8) Charsets.UTF_8 else Charsets.ISO_8859_1)
-        if (a == null || a < 0 || bytes.isEmpty()) { status.text = "Adresse ou texte invalide."; return }
-        if (a + bytes.size > edited.size) { status.text = "Dépassement : ${a + bytes.size} octets demandés, ${edited.size} disponibles."; return }
+        if (bank < 0 || bytes.isEmpty()) { status.text = "Bank ou texte invalide."; return false }
+        if (a + bytes.size > edited.size) { status.text = "Dépassement : ${a + bytes.size} octets demandés, ${edited.size} disponibles."; return false }
         bytes.copyInto(edited, a)
         page = a / PAGE
         buildPage()
-        status.text = "${bytes.size} octet(s) placés à l'adresse $a (jaune). Touchez « Écrire les modifications »."
+        status.text = "${bytes.size} octet(s) placés dès la Bank ${bank + 1} (en jaune). Touchez « Écrire les modifications »."
+        return true
+    }
+
+    private fun updateRead() {
+        if (!::readView.isInitialized) return
+        if (original.isEmpty()) { readView.text = "(aucun tag lu)"; return }
+        val lt = letters(original, "")
+        readView.text = (0 until original.size / blockSize).joinToString("\n") { b ->
+            "Bank ${b + 1} : " + (b * blockSize until (b + 1) * blockSize).joinToString("") { lt[it] }
+        }
     }
 
     private fun arm() {
@@ -230,7 +249,9 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
     private fun load(id: ByteArray, data: ByteArray, size: Int) {
         uid = id; blockSize = size; original = data; edited = data.copyOf(); page = 0
         status.text = "UID : ${id.reversedArray().joinToString(" ") { "%02X".format(it) }}\n${data.size} octets, ${data.size / size} banks de $size octets.\nTouchez une case pour modifier (jaune = modifié)."
+        bankSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, (1..data.size / size).map { "Bank $it" })
         buildPage()
+        updateRead()
     }
 
     override fun onResume() {
