@@ -33,6 +33,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
     private var utf8 = false
     private var syncing = false
     @Volatile private var armed: ByteArray? = null
+    @Volatile private var action = 0   // 0 = rien, 1 = lecture, 2 = écriture
     private val hexCells = arrayOfNulls<EditText>(PAGE)
     private val letterCells = arrayOfNulls<EditText>(PAGE)
 
@@ -68,21 +69,26 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         val txt = EditText(this).apply { hint = "Texte à écrire"; isSingleLine = true; layoutParams = LinearLayout.LayoutParams(0, -2, 2f) }
         val textRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; addView(bankSpinner); addView(txt) }
         val put = Button(this).apply { text = "Placer dans le tableau"; setOnClickListener { insertText(bankSpinner.selectedItemPosition, txt.text.toString()) } }
-        val putWrite = Button(this).apply {
-            text = "Placer et écrire le tag"
-            setOnClickListener { if (insertText(bankSpinner.selectedItemPosition, txt.text.toString())) arm() }
-        }
         val readTitle = TextView(this).apply { text = "Contenu du tag (texte) :" }
         val writeTitle = TextView(this).apply { text = "Écrire à partir de la bank :" }
-        val write = Button(this).apply { text = "Écrire les modifications"; setOnClickListener { arm() } }
+        val readBtn = Button(this).apply {
+            text = "LECTURE"; layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            setOnClickListener {
+                armed = null; action = 1
+                status.text = "MODE LECTURE : approchez le tag (rien ne sera écrit)." +
+                    if (edited.isNotEmpty() && !edited.contentEquals(original)) "\nAttention : les modifications non écrites seront remplacées." else ""
+            }
+        }
+        val write = Button(this).apply { text = "ÉCRITURE"; layoutParams = LinearLayout.LayoutParams(0, -2, 1f); setOnClickListener { arm() } }
+        val modeRow = LinearLayout(this).apply { addView(readBtn); addView(write) }
         val cancel = Button(this).apply {
             text = "Annuler les modifications"
-            setOnClickListener { armed = null; edited = original.copyOf(); buildPage(); status.text = "Modifications annulées." }
+            setOnClickListener { armed = null; action = 0; edited = original.copyOf(); buildPage(); status.text = "Modifications annulées." }
         }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(12, 12, 12, 12)
-            listOf(status, readTitle, readView, encRow, writeTitle, textRow, put, putWrite, write, cancel, nav, grid).forEach { addView(it) }
+            listOf(status, modeRow, readTitle, readView, encRow, writeTitle, textRow, put, cancel, nav, grid).forEach { addView(it) }
         }
         setContentView(ScrollView(this).apply { fitsSystemWindows = true; addView(box) })
         status.text = if (nfc == null) "Pas de NFC sur ce téléphone." else "Approchez le tag pour le lire."
@@ -226,7 +232,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         bytes.copyInto(edited, a)
         page = a / PAGE
         buildPage()
-        status.text = "${bytes.size} octet(s) placés dès la Bank ${bank + 1} (en jaune). Touchez « Écrire les modifications »."
+        status.text = "${bytes.size} octet(s) placés dès la Bank ${bank + 1} (en jaune). Touchez ÉCRITURE puis approchez le tag."
         return true
     }
 
@@ -242,8 +248,8 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
     private fun arm() {
         if (edited.isEmpty()) { status.text = "Lisez d'abord un tag."; return }
         if (edited.contentEquals(original)) { status.text = "Aucune modification à écrire."; return }
-        armed = edited.copyOf()
-        status.text = "ÉCRITURE PRÊTE. Approchez le même tag et ne bougez plus."
+        armed = edited.copyOf(); action = 2
+        status.text = "MODE ÉCRITURE : approchez le même tag et ne bougez plus."
     }
 
     private fun load(id: ByteArray, data: ByteArray, size: Int) {
@@ -260,10 +266,11 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         nfc?.enableReaderMode(this, this, NfcAdapter.FLAG_READER_NFC_V or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK, null)
     }
 
-    override fun onPause() { super.onPause(); nfc?.disableReaderMode(this); armed = null }
+    override fun onPause() { super.onPause(); nfc?.disableReaderMode(this); armed = null; action = 0 }
 
     override fun onTagDiscovered(tag: Tag) {
         val v = NfcV.get(tag) ?: return show("Tag non ISO 15693.")
+        if (action == 0) return show("Touchez LECTURE ou ÉCRITURE, puis approchez le tag.")
         val job = armed
         val orig = original
         try {
@@ -280,6 +287,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
             val total = count * size
             if (job == null) {
                 val data = readRange(v, id, 0, total, size)
+                action = 0
                 runOnUiThread { load(id, data, size) }
             } else {
                 val known = uid
@@ -295,7 +303,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                 }
                 val check = readRange(v, id, 0, total, size)
                 if (!check.contentEquals(job)) throw IOException("La relecture ne correspond pas.")
-                armed = null
+                armed = null; action = 0
                 runOnUiThread { load(id, check, size); status.text = "ÉCRITURE OK : $n bank(s) écrit(s) et vérifié(s)." }
             }
         } catch (e: Exception) {
