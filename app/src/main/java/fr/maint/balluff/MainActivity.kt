@@ -35,8 +35,9 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
     private var segs = listOf<Seg>()
     private var builtStart = ""
     private var builtLen = ""
-    @Volatile private var armed: ByteArray? = null
-    @Volatile private var action = 0           // 0 rien, 1 lecture, 2 écriture
+    private lateinit var readBtn: Button
+    private lateinit var writeBtn: Button
+    @Volatile private var action = 1           // 1 = mode lecture, 2 = mode écriture (restent actifs)
     private val modeNames = listOf("ASCII", "ISO-8859-1", "UTF-8", "HEX")
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -110,17 +111,19 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
 
         status = TextView(this).apply {
             textSize = 13f; setPadding(dp(14), dp(6), dp(14), dp(6)); maxLines = 4; setBackgroundColor(0xFFFFF8E1.toInt())
-            text = if (nfc == null) "Pas de NFC sur ce téléphone." else "Touchez LECTURE puis approchez le tag."
+            text = if (nfc == null) "Pas de NFC sur ce téléphone." else "MODE LECTURE : approchez le tag."
         }
         val bottom = LinearLayout(this).apply {
             gravity = Gravity.CENTER; setBackgroundColor(0xFF1E6FB0.toInt()); setPadding(dp(8), dp(6), dp(8), dp(10))
-            addView(pill("Lecture", 0xFF29A3D8.toInt()) { onReadClick() })
-            addView(pill("Écriture", 0xFFF28C00.toInt()) { onWriteClick() })
+            readBtn = pill("Lecture", 0xFF29A3D8.toInt()) { onReadClick() }
+            writeBtn = pill("Écriture", 0xFFF28C00.toInt()) { onWriteClick() }
+            addView(readBtn); addView(writeBtn)
         }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(0xFFE8EFF6.toInt()); fitsSystemWindows = true
             addView(topBar); addView(scroll); addView(status); addView(bottom)
         })
+        setMode(1)
     }
 
     // ---------- Codage / décodage ----------
@@ -230,22 +233,34 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
     private fun commitEdits() { collect()?.let { work = it } }
 
     // ---------- Boutons ----------
+    private fun setMode(a: Int) {
+        action = a
+        readBtn.alpha = if (a == 1) 1f else 0.45f
+        writeBtn.alpha = if (a == 2) 1f else 0.45f
+    }
+
     private fun onReadClick() {
-        val pending = collect()?.let { !it.contentEquals(original) } ?: false
-        armed = null; action = 1
-        status.text = "MODE LECTURE : approchez le tag (rien ne sera écrit)." +
-            if (pending) "\nAttention : les modifications non écrites seront remplacées." else ""
+        val hadEdits = collect()?.let { !it.contentEquals(original) } ?: false
+        if (original.isNotEmpty()) { work = original.copyOf(); buildSegs() }
+        setMode(1)
+        status.text = "MODE LECTURE : approchez le tag, il est lu tout de suite (rien n'est écrit)." +
+            if (hadEdits) "\nModifications non écrites annulées." else ""
     }
 
     private fun onWriteClick() {
-        if (original.isEmpty()) { status.text = "Lisez d'abord un tag."; return }
+        if (original.isEmpty()) { status.text = "Lisez d'abord un tag (mode Lecture)."; return }
+        setMode(2)
+        status.text = "MODE ÉCRITURE : modifiez le texte, puis approchez le même tag, il est écrit tout de suite."
+    }
+
+    // Appelée au moment où le tag est présenté en mode écriture
+    private fun prepareWrite(): ByteArray? {
         if (builtStart != startEt.text.toString() || builtLen != lenEt.text.toString()) {
-            status.text = "Validez Start / Length avec la touche OK du clavier avant d'écrire."; return
+            status.text = "Validez Start / Length avec la touche OK du clavier, puis représentez le tag."; return null
         }
-        val d = collect() ?: return
-        if (d.contentEquals(original)) { status.text = "Aucune modification à écrire."; return }
-        armed = d; action = 2
-        status.text = "MODE ÉCRITURE : approchez le même tag et ne bougez plus."
+        val d = collect() ?: return null
+        if (d.contentEquals(original)) { status.text = "Aucune modification à écrire."; return null }
+        return d
     }
 
     private fun load(id: ByteArray, data: ByteArray, size: Int) {
@@ -258,17 +273,27 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
 
     override fun onResume() {
         super.onResume()
+        setMode(action)
         if (nfc?.isEnabled == false) status.text = "Activez le NFC dans les réglages."
         nfc?.enableReaderMode(this, this, NfcAdapter.FLAG_READER_NFC_V or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK, null)
     }
 
-    override fun onPause() { super.onPause(); nfc?.disableReaderMode(this); armed = null; action = 0 }
+    override fun onPause() { super.onPause(); nfc?.disableReaderMode(this); action = 1 }
 
     // ---------- NFC ----------
     override fun onTagDiscovered(tag: Tag) {
         val v = NfcV.get(tag) ?: return show("Tag non ISO 15693.")
-        if (action == 0) return show("Touchez LECTURE ou ÉCRITURE, puis approchez le tag.")
-        val job = armed
+        val job: ByteArray?
+        if (action == 2) {
+            val ft = java.util.concurrent.FutureTask<ByteArray?> { prepareWrite() }
+            runOnUiThread(ft)
+            job = ft.get() ?: return
+        } else {
+            val ft = java.util.concurrent.FutureTask<Boolean> { collect()?.let { !it.contentEquals(original) } ?: false }
+            runOnUiThread(ft)
+            if (ft.get()) return show("Modifications non écrites : touchez Écriture pour les écrire, ou Lecture pour les annuler.")
+            job = null
+        }
         val orig = original
         try {
             v.connect()
@@ -284,7 +309,6 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
             val total = count * size
             if (job == null) {
                 val data = readRange(v, id, 0, total, size)
-                action = 0
                 runOnUiThread { load(id, data, size) }
             } else {
                 val known = uid
@@ -300,11 +324,10 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                 }
                 val check = readRange(v, id, 0, total, size)
                 if (!check.contentEquals(job)) throw IOException("La relecture ne correspond pas.")
-                armed = null; action = 0
-                runOnUiThread { load(id, check, size); status.text = "ÉCRITURE OK : $n bloc(s) écrit(s) et vérifié(s)." }
+                runOnUiThread { setMode(1); load(id, check, size); status.text = "ÉCRITURE OK : $n bloc(s) écrit(s) et vérifié(s). Retour en mode lecture." }
             }
         } catch (e: Exception) {
-            show("Erreur : ${e.message}\nReposez le tag." + if (job != null) "\nL'écriture a pu être partielle : elle reste armée." else "")
+            show("Erreur : ${e.message}\nReposez le tag." + if (job != null) "\nL'écriture a pu être partielle : le mode écriture reste actif." else "")
         } finally {
             runCatching { v.close() }
         }
